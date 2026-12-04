@@ -1,0 +1,96 @@
+import os
+import sys
+import time
+import telebot
+from telebot.types import ForceReply
+from sqlalchemy import text
+from dotenv import load_dotenv, find_dotenv
+
+# Inyectar la ruta raíz del proyecto para que encuentre la carpeta 'src'
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# Importar motor de conexión de la arquitectura actual
+from src.extraction.database import get_dwh_engine
+
+# 1. Setup y Variables de Entorno
+env_path = find_dotenv()
+load_dotenv(env_path)
+engine = get_dwh_engine()
+
+# 2. Extraer Token Dinámicamente desde el DWH (Tabla de Configuración)
+with engine.connect() as conn:
+    token_row = conn.execute(text(
+        "SELECT telegram_token FROM dwh_galan.cfg_bots WHERE bot_id = 'BOT_RENDIMIENTOS' AND is_active = true")).fetchone()
+    if not token_row:
+        print("❌ ERROR: No se encontró el bot 'BOT_RENDIMIENTOS' activo en la tabla dwh_galan.cfg_bots.")
+        os._exit(1)
+    TOKEN = token_row[0]
+
+# 3. Inicializar Bot
+bot = telebot.TeleBot(TOKEN)
+print(
+    f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Listener de Telegram iniciado. Conectado al DWH. Escuchando respuestas...")
+
+
+# 4. Handlers de Eventos (Callbacks de los botones Inline)
+@bot.callback_query_handler(func=lambda call: call.data.startswith('outlier_'))
+def handle_outlier_callback(call):
+    # Eliminar los botones del mensaje original para evitar clics duplicados
+    try:
+        bot.edit_message_reply_markup(chat_id=call.message.chat.id, message_id=call.message.message_id,
+                                      reply_markup=None)
+    except Exception as e:
+        print(f"Aviso: No se pudo editar el markup: {e}")
+
+    data = call.data.split('|')
+
+    # Desempaquetado seguro con Fallback para botones antiguos (poc)
+    if len(data) >= 5:
+        action, fecha, maestro_id, sublinea, base = data[0], data[1], data[2], data[3], data[4]
+    else:
+        # Si el botón es viejo y solo traía 4 datos, asumimos 'LECHE' para no romper
+        action, fecha, maestro_id, sublinea = data[0], data[1], data[2], data[3]
+        base = 'LECHE'
+
+    user_id_telegram = str(call.from_user.id)  # Guardamos el ID de telegram como rastro de auditoría
+
+    if action == "outlier_erp":
+        bot.send_message(call.message.chat.id, f"✅ Compromiso ERP guardado para _{sublinea}_ (Base {base}).",
+                         parse_mode="Markdown")
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO dwh_galan.justificacion_rendimientos (fecha, maestro_id, base_rendimiento, user_id, tipo, estado) VALUES (:f, :m, :b, :u, 'Ajuste ERP', 'Pendiente ERP')"),
+                {"f": fecha, "m": maestro_id, "b": base, "u": user_id_telegram}
+            )
+        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] INSERT [Ajuste ERP] completado para {sublinea} - {base}.")
+
+    elif action == "outlier_justify":
+        msg = bot.send_message(call.message.chat.id,
+                               f"Escribe la justificación técnica para *{sublinea}* (Base {base}):",
+                               parse_mode="Markdown", reply_markup=ForceReply(selective=False))
+        bot.register_next_step_handler(msg, process_justification_step, fecha, maestro_id, sublinea, base,
+                                       user_id_telegram)
+
+
+def process_justification_step(message, fecha, maestro_id, sublinea, base, user_id_telegram):
+    justificacion_texto = message.text
+    bot.send_message(message.chat.id, f"✅ Justificación de _{sublinea}_ (Base {base}) insertada correctamente.",
+                     parse_mode="Markdown")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO dwh_galan.justificacion_rendimientos (fecha, maestro_id, base_rendimiento, user_id, tipo, texto, estado) VALUES (:f, :m, :b, :u, 'Es normal', :t, 'Aprobado Automatico')"),
+            {"f": fecha, "m": maestro_id, "b": base, "u": user_id_telegram, "t": justificacion_texto}
+        )
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] INSERT [Es normal] completado para {sublinea} - {base}.")
+
+
+# 5. Ciclo Infinito de Escucha (Resiliente a caídas de red)
+if __name__ == "__main__":
+    while True:
+        try:
+            bot.infinity_polling(timeout=60, long_polling_timeout=60)
+        except Exception as e:
+            print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] ⚠️ Error en polling: {e}. Reintentando en 10 segundos...")
+            time.sleep(10)

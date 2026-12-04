@@ -1,0 +1,149 @@
+import os
+import telebot
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+from prefect import task, flow, get_run_logger
+import pandas as pd
+from sqlalchemy import text
+from dotenv import load_dotenv, find_dotenv
+
+from src.extraction.database import get_dwh_engine
+
+# Cargar variables de entorno
+env_path = find_dotenv()
+load_dotenv(env_path)
+
+
+@task(name="Motor de Alertas Telegram")
+def send_telegram_alerts():
+    logger = get_run_logger()
+    engine = get_dwh_engine()
+
+    with engine.connect() as conn:
+        # 1. Obtener Bots Activos
+        bots_query = "SELECT bot_id, bot_name, telegram_token FROM dwh_galan.cfg_bots WHERE is_active = true"
+        bots_df = pd.read_sql(bots_query, conn)
+
+        for _, bot_row in bots_df.iterrows():
+            bot_id = bot_row['bot_id']
+            token = bot_row['telegram_token']
+            bot = telebot.TeleBot(token)
+
+            logger.info(f"🤖 Despertando Bot: {bot_row['bot_name']}")
+
+            # 2. Extraer Alertas Activas para este Bot
+            alertas = conn.execute(text("""
+                SELECT alerta_id, nombre, tipo_alerta, query_extraccion
+                FROM dwh_galan.cfg_alertas
+                WHERE bot_id = :b AND is_active = true
+            """), {"b": bot_id}).fetchall()
+
+            for alerta in alertas:
+                alerta_id, alerta_nombre, tipo_alerta, sql_extraccion = alerta
+
+                # 3. Obtener Suscriptores de la alerta
+                susc_query = text("""
+                    SELECT d.chat_id 
+                    FROM dwh_galan.cfg_suscripciones s
+                    JOIN dwh_galan.cfg_destinatarios d ON s.user_id = d.user_id
+                    WHERE s.alerta_id = :a AND s.is_active = true AND d.is_active = true
+                """)
+                suscriptores = [row[0] for row in conn.execute(susc_query, {"a": alerta_id}).fetchall()]
+
+                if not suscriptores:
+                    logger.warning(f"⚠️ La alerta '{alerta_nombre}' no tiene suscriptores activos. Saltando.")
+                    continue
+
+                # 4. Ejecutar el Motor SQL configurado en Google Sheets
+                logger.info(f"📊 Evaluando datos para: {alerta_nombre} ({len(suscriptores)} destinatarios)")
+                try:
+                    resultados = conn.execute(text(sql_extraccion)).fetchall()
+                except Exception as e:
+                    logger.error(f"❌ Error ejecutando el query de {alerta_nombre}: {e}")
+                    continue
+
+                if not resultados:
+                    logger.info(f"✔️ Todo en orden. Sin datos anómalos para '{alerta_nombre}'.")
+                    continue
+
+                # 5. Formateo y Envío Multicast
+                if tipo_alerta == "INFORMATIVA":
+                    # Alertas agrupadas en un solo mensaje grande
+                    msg = f"🔴 *{alerta_nombre.upper()}:*\n\n"
+                    for f in resultados:
+                        sublinea, cons_lts, doc_lts, cons_crema, doc_crema, fecha = f
+                        cons_lts = cons_lts or 0
+                        cons_crema = cons_crema or 0
+
+                        if cons_lts > 0 and cons_crema > 0:
+                            msg += f"• *{sublinea} ({fecha}):* Consumo de {cons_lts:,.0f} Lts (Docs: {doc_lts}) y {cons_crema:,.0f} Kgs crema (Docs: {doc_crema}), sin producción ingresada.\n\n"
+                        elif cons_lts > 0:
+                            msg += f"• *{sublinea} ({fecha}):* Consumo de {cons_lts:,.0f} Lts (Docs: {doc_lts}), sin producción ingresada.\n\n"
+                        else:
+                            msg += f"• *{sublinea} ({fecha}):* Consumo de {cons_crema:,.0f} Kgs crema (Docs: {doc_crema}), sin producción ingresada.\n\n"
+
+                    msg += "Por favor, ingresen al ERP ARCO y ajusten la producción o eliminen el consumo fantasma."
+
+                    for chat_id in suscriptores:
+                        try:
+                            bot.send_message(chat_id, msg, parse_mode="Markdown")
+                            logger.info(f"✉️ [INFORMATIVA] Enviada a {chat_id}")
+                        except Exception as e:
+                            logger.error(f"❌ Fallo enviando a {chat_id}: {e}")
+
+                elif tipo_alerta == "INTERACTIVA":
+                    # Alertas enviadas registro por registro con Botones
+                    for at in resultados:
+                        fecha, maestro_id, sublinea = at[0], at[1], at[2]
+                        cons_lts, doc_lts, cons_crema, doc_crema = at[3], at[4], at[5], at[6]
+                        prod_kg, doc_prod = at[7], at[8]
+                        rend_l_real, rend_l_hist, rend_c_real, rend_c_hist = at[9], at[10], at[11], at[12]
+
+                        is_leche_outlier = at[13] == 1
+                        is_crema_outlier = at[14] == 1
+
+                        alertas_presentes = []
+                        if is_leche_outlier:
+                            alertas_presentes.append("LECHE")
+                        if is_crema_outlier:
+                            alertas_presentes.append("CREMA")
+
+                        for base in alertas_presentes:
+                            if base == "LECHE":
+                                rend_real, rend_hist = rend_l_real * 100, rend_l_hist * 100
+                                cons_val, cons_docs, cons_label = cons_lts or 0, doc_lts, "Lts"
+                                msg_header = f"🟠 *{alerta_nombre.upper()} - BASE LECHE ({fecha}) - {sublinea}:*\n\n"
+                            else:
+                                rend_real, rend_hist = rend_c_real * 100, rend_c_hist * 100
+                                cons_val, cons_docs, cons_label = cons_crema or 0, doc_crema, "Kgs"
+                                msg_header = f"🟠 *{alerta_nombre.upper()} - BASE CREMA ({fecha}) - {sublinea}:*\n\n"
+
+                            estado_texto = "alto" if rend_real > rend_hist else "bajo"
+
+                            msg = msg_header
+                            msg += f"Rendimiento {estado_texto} {rend_real:,.2f}% (Promedio esperado: {rend_hist:,.2f}%)\n"
+                            msg += f"Producción: {prod_kg:,.2f} Kgs (Docs: {doc_prod})\n"
+                            msg += f"Consumo: {cons_val:,.2f} {cons_label} (Docs: {cons_docs})\n\n"
+                            msg += "¿Qué acción tomamos?"
+
+                            markup = InlineKeyboardMarkup(row_width=1)
+                            btn1 = InlineKeyboardButton("📝 Es normal (Justificar)",
+                                                        callback_data=f"outlier_justify|{fecha}|{maestro_id}|{sublinea}|{base}")
+                            btn2 = InlineKeyboardButton("⚙️ Ajuste ERP ARCO",
+                                                        callback_data=f"outlier_erp|{fecha}|{maestro_id}|{sublinea}|{base}")
+                            markup.add(btn1, btn2)
+
+                            for chat_id in suscriptores:
+                                try:
+                                    bot.send_message(chat_id, msg, parse_mode="Markdown", reply_markup=markup)
+                                    logger.info(f"✉️ [INTERACTIVA] Atípico de {sublinea} ({base}) enviado a {chat_id}")
+                                except Exception as e:
+                                    logger.error(f"❌ Fallo enviando a {chat_id}: {e}")
+
+
+@flow(name="Galan: Dispatch Telegram Alerts")
+def flow_send_telegram_alerts():
+    send_telegram_alerts()
+
+
+if __name__ == "__main__":
+    flow_send_telegram_alerts()

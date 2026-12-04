@@ -1,0 +1,10 @@
+alertas_activas:
+  - id_alerta: "rendimiento_mtd_001"
+    nombre: "Control de Faltantes y Atípicos (DWH Galán)"
+    estado: "activo"
+    telegram_token: "8948288764:AAHpXG867kVlBDRMjU3cLlQr1RSJ4cs6g0Q"
+    frecuencia_cron: "0 7 * * *"
+    destinatarios:
+      - nombre: "Sebastian"
+        chat_id: "7899053614"
+        rol: "Desarrollador"
